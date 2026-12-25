@@ -292,17 +292,16 @@ impl super::Queue for Client {
                 .map(|(&ep, rk)| (rk.as_str(), ep))
                 .collect();
 
+            let ctx = QueueContext {
+                play_queue_id,
+                machine_id: &machine_id,
+                current_rk: current_rk.as_deref(),
+                rk_to_ep: &rk_to_ep,
+            };
+
             for (ep, rk) in &to_put {
-                self.insert_play_queue_episode(
-                    play_queue_id,
-                    &machine_id,
-                    &mut queue,
-                    *ep,
-                    rk,
-                    current_rk.as_deref(),
-                    &rk_to_ep,
-                )
-                .await?;
+                self.insert_play_queue_episode(&ctx, &mut queue, *ep, rk)
+                    .await?;
                 info!("appended {ep} to play queue");
                 success.insert(*ep);
             }
@@ -364,19 +363,15 @@ impl Client {
         &self.play_queue_cache
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn insert_play_queue_episode(
         &self,
-        play_queue_id: i64,
-        machine_id: &str,
+        ctx: &QueueContext<'_>,
         queue: &mut PlayQueueState,
         ep: EpisodeRef,
         rk: &str,
-        current_rk: Option<&str>,
-        rk_to_ep: &HashMap<&str, EpisodeRef>,
     ) -> Result<()> {
-        let anchor = queue.insertion_anchor(ep, current_rk, rk_to_ep);
-        let selected_id = queue.selected_item_id(current_rk);
+        let anchor = queue.insertion_anchor(ep, ctx.current_rk, ctx.rk_to_ep);
+        let selected_id = queue.selected_item_id(ctx.current_rk);
         let previous_ids: HashSet<i64> = queue.items.iter().filter_map(|i| i.item_id).collect();
         // Omit next=1 only when the anchor is already the tail of the Up Next
         // block and is not the selected item, so Plex appends directly after
@@ -385,20 +380,22 @@ impl Client {
             (anchor, queue.last_added_item_id),
             (Some(a), Some(last_added)) if a == last_added && Some(a) != selected_id
         );
-        let uri =
-            format!("server://{machine_id}/com.plexapp.plugins.library/library/metadata/{rk}");
+        let uri = format!(
+            "server://{}/com.plexapp.plugins.library/library/metadata/{rk}",
+            ctx.machine_id
+        );
         let Some(updated) = self
-            .put_play_queue_item(play_queue_id, &uri, play_next)
+            .put_play_queue_item(ctx.play_queue_id, &uri, play_next)
             .await?
         else {
             return Ok(());
         };
         *queue = updated;
         if let Some(anchor_id) = anchor
-            && let Some(added_id) = queue.find_added_item_id(rk, &previous_ids, current_rk)
+            && let Some(added_id) = queue.find_added_item_id(rk, &previous_ids, ctx.current_rk)
             && !queue.is_immediately_after(added_id, anchor_id)
             && let Some(moved) = self
-                .move_play_queue_item(play_queue_id, added_id, anchor_id)
+                .move_play_queue_item(ctx.play_queue_id, added_id, anchor_id)
                 .await?
         {
             *queue = moved;
@@ -436,6 +433,7 @@ impl Client {
             .await?
             .error_for_status()
             .with_context(|| format!("PUT /playQueues/{play_queue_id}"))?;
+        // The server accepted the mutation; treat an empty or non-queue body as no state update.
         Ok(response
             .json::<Value>()
             .await
@@ -472,12 +470,20 @@ impl Client {
                     "PUT /playQueues/{play_queue_id}/items/{item_id}/move?after={after_item_id}"
                 )
             })?;
+        // The server accepted the mutation; treat an empty or non-queue body as no state update.
         Ok(response
             .json::<Value>()
             .await
             .ok()
             .and_then(|v| PlayQueueState::from_value(&v)))
     }
+}
+
+struct QueueContext<'a> {
+    play_queue_id: i64,
+    machine_id: &'a str,
+    current_rk: Option<&'a str>,
+    rk_to_ep: &'a HashMap<&'a str, EpisodeRef>,
 }
 
 fn parse_i64(value: &Value) -> Option<i64> {
@@ -1233,31 +1239,47 @@ mod test {
         serde_json::json!({ "MediaContainer": mc })
     }
 
-    // When later-season episodes are already queued after s01e01, s01e02 is
-    // inserted with next=1 and s01e03 is appended to the Up Next block without
-    // next=1 (no move needed when playQueueLastAddedItemID tracks s01e02).
-    #[tokio::test]
-    async fn queue_append_inserts_before_later_season() -> Result<(), Box<dyn std::error::Error>> {
-        let server = httpmock::MockServer::start_async().await;
-
-        let _sessions_mock = server
+    async fn setup_two_season_client(
+        server: &httpmock::MockServer,
+    ) -> Result<(plex::Client, NowPlaying), Box<dyn std::error::Error>> {
+        server
             .mock_async(|when, then| {
                 when.path("/pathprefix/status/sessions");
                 then.json_body(sessions_for_queue());
             })
             .await;
-        let _identity_mock = server
+        server
             .mock_async(|when, then| {
                 when.path("/pathprefix/identity");
                 then.json_body(identity());
             })
             .await;
-        let _leaves_mock = server
+        server
             .mock_async(|when, then| {
                 when.path("/pathprefix/library/metadata/100/allLeaves");
                 then.json_body(series_leaves_two_seasons());
             })
             .await;
+        let client = plex::Client::new(&server.url("/pathprefix"), "secret")?;
+        client
+            .play_queue_cache()
+            .write()
+            .await
+            .insert("session-1".into(), 99);
+        let np = NowPlaying {
+            season: 1,
+            episode: 1,
+            session_id: Some("session-1".into()),
+            ..np_default()
+        };
+        Ok((client, np))
+    }
+
+    // Later-season episodes queued: s01e02 uses next=1, s01e03 appends via Up Next
+    #[tokio::test]
+    async fn queue_append_inserts_before_later_season() -> Result<(), Box<dyn std::error::Error>> {
+        let server = httpmock::MockServer::start_async().await;
+        let (client, np) = setup_two_season_client(&server).await?;
         let _queue_mock = server
             .mock_async(|when, then| {
                 when.method(httpmock::Method::GET)
@@ -1314,18 +1336,6 @@ mod test {
             })
             .await;
 
-        let client = plex::Client::new(&server.url("/pathprefix"), "secret")?;
-        client
-            .play_queue_cache()
-            .write()
-            .await
-            .insert("session-1".into(), 99);
-        let np = NowPlaying {
-            season: 1,
-            episode: 1,
-            session_id: Some("session-1".into()),
-            ..np_default()
-        };
         let result = Queue::append(
             &client,
             &np,
@@ -1343,31 +1353,12 @@ mod test {
         Ok(())
     }
 
-    // When s01e02 is already in the queue before s02e01 and no Up Next anchor
-    // is set, s01e03 is inserted with next=1 and moved immediately after s01e02.
+    // Existing predecessor without Up Next anchor triggers a move after it
     #[tokio::test]
     async fn queue_append_moves_after_existing_predecessor()
     -> Result<(), Box<dyn std::error::Error>> {
         let server = httpmock::MockServer::start_async().await;
-
-        let _sessions_mock = server
-            .mock_async(|when, then| {
-                when.path("/pathprefix/status/sessions");
-                then.json_body(sessions_for_queue());
-            })
-            .await;
-        let _identity_mock = server
-            .mock_async(|when, then| {
-                when.path("/pathprefix/identity");
-                then.json_body(identity());
-            })
-            .await;
-        let _leaves_mock = server
-            .mock_async(|when, then| {
-                when.path("/pathprefix/library/metadata/100/allLeaves");
-                then.json_body(series_leaves_two_seasons());
-            })
-            .await;
+        let (client, np) = setup_two_season_client(&server).await?;
         let _queue_mock = server
             .mock_async(|when, then| {
                 when.method(httpmock::Method::GET)
@@ -1408,18 +1399,6 @@ mod test {
             })
             .await;
 
-        let client = plex::Client::new(&server.url("/pathprefix"), "secret")?;
-        client
-            .play_queue_cache()
-            .write()
-            .await
-            .insert("session-1".into(), 99);
-        let np = NowPlaying {
-            season: 1,
-            episode: 1,
-            session_id: Some("session-1".into()),
-            ..np_default()
-        };
         let result = Queue::append(&client, &np, &[EpisodeRef::new(1, 3)]).await?;
 
         assert_eq!(result, [EpisodeRef::new(1, 3)].into_iter().collect());
@@ -1428,31 +1407,12 @@ mod test {
         Ok(())
     }
 
-    // If the PUT response omits playQueueLastAddedItemID, the second episode
-    // is still ordered after the first via a move call.
+    // Missing playQueueLastAddedItemID after first insert orders second via move
     #[tokio::test]
     async fn queue_append_moves_when_last_added_unset_after_first_insert()
     -> Result<(), Box<dyn std::error::Error>> {
         let server = httpmock::MockServer::start_async().await;
-
-        let _sessions_mock = server
-            .mock_async(|when, then| {
-                when.path("/pathprefix/status/sessions");
-                then.json_body(sessions_for_queue());
-            })
-            .await;
-        let _identity_mock = server
-            .mock_async(|when, then| {
-                when.path("/pathprefix/identity");
-                then.json_body(identity());
-            })
-            .await;
-        let _leaves_mock = server
-            .mock_async(|when, then| {
-                when.path("/pathprefix/library/metadata/100/allLeaves");
-                then.json_body(series_leaves_two_seasons());
-            })
-            .await;
+        let (client, np) = setup_two_season_client(&server).await?;
         let _queue_mock = server
             .mock_async(|when, then| {
                 when.method(httpmock::Method::GET)
@@ -1505,18 +1465,6 @@ mod test {
             })
             .await;
 
-        let client = plex::Client::new(&server.url("/pathprefix"), "secret")?;
-        client
-            .play_queue_cache()
-            .write()
-            .await
-            .insert("session-1".into(), 99);
-        let np = NowPlaying {
-            season: 1,
-            episode: 1,
-            session_id: Some("session-1".into()),
-            ..np_default()
-        };
         let result = Queue::append(
             &client,
             &np,
@@ -1534,31 +1482,12 @@ mod test {
         Ok(())
     }
 
-    // Episodes that appear only before the currently selected item in queue
-    // history are not treated as already upcoming.
+    // Episodes only before the selected item are not treated as already upcoming
     #[tokio::test]
     async fn queue_append_ignores_history_before_selected() -> Result<(), Box<dyn std::error::Error>>
     {
         let server = httpmock::MockServer::start_async().await;
-
-        let _sessions_mock = server
-            .mock_async(|when, then| {
-                when.path("/pathprefix/status/sessions");
-                then.json_body(sessions_for_queue());
-            })
-            .await;
-        let _identity_mock = server
-            .mock_async(|when, then| {
-                when.path("/pathprefix/identity");
-                then.json_body(identity());
-            })
-            .await;
-        let _leaves_mock = server
-            .mock_async(|when, then| {
-                when.path("/pathprefix/library/metadata/100/allLeaves");
-                then.json_body(series_leaves_two_seasons());
-            })
-            .await;
+        let (client, np) = setup_two_season_client(&server).await?;
         let _queue_mock = server
             .mock_async(|when, then| {
                 when.method(httpmock::Method::GET)
@@ -1587,18 +1516,6 @@ mod test {
             })
             .await;
 
-        let client = plex::Client::new(&server.url("/pathprefix"), "secret")?;
-        client
-            .play_queue_cache()
-            .write()
-            .await
-            .insert("session-1".into(), 99);
-        let np = NowPlaying {
-            season: 1,
-            episode: 1,
-            session_id: Some("session-1".into()),
-            ..np_default()
-        };
         let result = Queue::append(&client, &np, &[EpisodeRef::new(1, 2)]).await?;
 
         assert_eq!(result, [EpisodeRef::new(1, 2)].into_iter().collect());
@@ -1606,31 +1523,12 @@ mod test {
         Ok(())
     }
 
-    // In a mixed-series queue, the next episode is inserted right after the
-    // selected item and before the other show.
+    // Mixed-series queue inserts the next episode before the other show
     #[tokio::test]
     async fn queue_append_mixed_series_inserts_before_other_show()
     -> Result<(), Box<dyn std::error::Error>> {
         let server = httpmock::MockServer::start_async().await;
-
-        let _sessions_mock = server
-            .mock_async(|when, then| {
-                when.path("/pathprefix/status/sessions");
-                then.json_body(sessions_for_queue());
-            })
-            .await;
-        let _identity_mock = server
-            .mock_async(|when, then| {
-                when.path("/pathprefix/identity");
-                then.json_body(identity());
-            })
-            .await;
-        let _leaves_mock = server
-            .mock_async(|when, then| {
-                when.path("/pathprefix/library/metadata/100/allLeaves");
-                then.json_body(series_leaves_two_seasons());
-            })
-            .await;
+        let (client, np) = setup_two_season_client(&server).await?;
         let _queue_mock = server
             .mock_async(|when, then| {
                 when.method(httpmock::Method::GET)
@@ -1661,18 +1559,6 @@ mod test {
             })
             .await;
 
-        let client = plex::Client::new(&server.url("/pathprefix"), "secret")?;
-        client
-            .play_queue_cache()
-            .write()
-            .await
-            .insert("session-1".into(), 99);
-        let np = NowPlaying {
-            season: 1,
-            episode: 1,
-            session_id: Some("session-1".into()),
-            ..np_default()
-        };
         let result = Queue::append(&client, &np, &[EpisodeRef::new(1, 2)]).await?;
 
         assert_eq!(result, [EpisodeRef::new(1, 2)].into_iter().collect());

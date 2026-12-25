@@ -14,12 +14,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Pending play-queue episodes now transfer when a user restarts or advances
-  playback under a new session ID, and stale owed episodes are dropped on
-  episode skips or backward jumps.
-- Plex: insert upcoming episodes into the active play queue at the right
-  position relative to the currently playing item instead of appending to the
-  end, so newly fetched episodes play before already-queued later seasons.
+- Preserve pending play-queue episodes when a user restarts or advances
+  playback under a new session ID, and drop stale pending episodes when
+  skipping forward or jumping backwards.
+- Plex: insert newly available episodes after the currently playing item
+  (and any preceding episodes already queued) instead of appending to the
+  end of the play queue.
 
 ### Security
 

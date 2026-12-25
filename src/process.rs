@@ -280,12 +280,9 @@ impl Actor {
                 // Advanced forward; drop now-playing or skipped episodes.
                 p.owed.retain(|&ep| ep > current);
             }
-            p.user = np.user.clone();
-            p.series = np.series.clone();
-            p.library.clone_from(&np.library);
-            p.current = current;
-            p.last_seen = now;
             if !p.owed.is_empty() {
+                p.current = current;
+                p.last_seen = now;
                 return;
             }
             self.pending.remove(sid);
@@ -309,11 +306,17 @@ impl Actor {
             return;
         }
         let mut adopted = BTreeSet::new();
-        for old_sid in matching {
-            if let Some(old) = self.pending.remove(&old_sid) {
+        for old_sid in &matching {
+            if let Some(old) = self.pending.remove(old_sid) {
                 adopted.extend(old.owed.into_iter().filter(|&ep| ep > current));
             }
         }
+        debug!(
+            from = ?matching,
+            to = sid,
+            owed = ?adopted,
+            "adopted pending queue episodes from previous session"
+        );
         self.pending.insert(
             sid.to_string(),
             Pending {
@@ -1254,8 +1257,7 @@ mod test {
         Ok(())
     }
 
-    // Restarting playback under a new session ID adopts pending episodes from
-    // the previous session without re-running the Sonarr search.
+    // New session ID adopts pending episodes without re-searching Sonarr
     #[tokio::test]
     #[test_log::test]
     async fn queue_session_restart_adopts_pending() -> Result<(), Box<dyn std::error::Error>> {
@@ -1307,8 +1309,7 @@ mod test {
         Ok(())
     }
 
-    // Pending episodes from one user are never adopted by another user even
-    // when watching the same series and episode.
+    // Pending episodes are not adopted by a different user on the same episode
     #[tokio::test]
     #[test_log::test]
     async fn queue_session_restart_does_not_cross_users() -> Result<(), Box<dyn std::error::Error>>
@@ -1338,10 +1339,13 @@ mod test {
             })
             .await?;
 
+        // Mark next episodes downloaded so the second user owes nothing of its own.
+        fake.set_episode_has_file(12, true);
+        fake.set_episode_has_file(13, true);
+
         let mut other = np_default();
         other.user.name = "other".to_string();
         other.user.id = "other-id".to_string();
-        queue.override_next(HashSet::new());
         actor
             .prefetch(NowPlaying {
                 series: Series::Title("TestShow".to_string()),
@@ -1352,20 +1356,32 @@ mod test {
             })
             .await?;
 
+        assert_eq!(queue.calls().len(), 1);
+        assert!(has_pending.load(Ordering::Relaxed));
+
+        // First user's session still retains and flushes its pending episodes.
+        actor
+            .prefetch(NowPlaying {
+                series: Series::Title("TestShow".to_string()),
+                season: 1,
+                episode: 1,
+                session_id: Some("44".into()),
+                ..np_default()
+            })
+            .await?;
+
         let calls = queue.calls();
         assert_eq!(calls.len(), 2);
-        assert_eq!(calls[0].0, "44");
-        assert_eq!(calls[1].0, "45");
+        assert_eq!(calls[1].0, "44");
         assert_eq!(
             calls[1].1,
             vec![EpisodeRef::new(1, 2), EpisodeRef::new(1, 3)]
         );
-        assert!(has_pending.load(Ordering::Relaxed));
+        assert!(!has_pending.load(Ordering::Relaxed));
         Ok(())
     }
 
-    // Advancing to the next episode under a new session ID retains still-owed
-    // future episodes even if Sonarr already marks them hasFile=true.
+    // Advancing under a new session ID keeps still-pending future episodes
     #[tokio::test]
     #[test_log::test]
     async fn queue_episode_advance_across_new_session_retains_future_owed()
@@ -1418,8 +1434,7 @@ mod test {
         Ok(())
     }
 
-    // Skipping forward past owed episodes drops them instead of enqueueing
-    // them after the later episode.
+    // Skipping forward in a session drops episodes at or before the new position
     #[tokio::test]
     #[test_log::test]
     async fn queue_jump_forward_drops_passed_owed() -> Result<(), Box<dyn std::error::Error>> {
@@ -1469,8 +1484,7 @@ mod test {
         Ok(())
     }
 
-    // Jumping backwards within the same session drops later owed episodes that
-    // no longer follow the current position.
+    // Jumping backwards in a session drops later pending episodes
     #[tokio::test]
     #[test_log::test]
     async fn queue_jump_backward_drops_later_owed() -> Result<(), Box<dyn std::error::Error>> {
@@ -1520,8 +1534,7 @@ mod test {
         Ok(())
     }
 
-    // Two concurrent sessions for the same user on different seasons keep
-    // their pending queues isolated.
+    // Concurrent sessions on different seasons keep separate pending queues
     #[tokio::test]
     #[test_log::test]
     async fn queue_two_devices_different_episodes_stay_isolated()
@@ -1571,9 +1584,20 @@ mod test {
                 ..np_default()
             })
             .await?;
+        assert!(has_pending.load(Ordering::Relaxed));
+
+        actor
+            .prefetch(NowPlaying {
+                series: Series::Title("TestShow".to_string()),
+                season: 2,
+                episode: 1,
+                session_id: Some("50".into()),
+                ..np_default()
+            })
+            .await?;
 
         let calls = queue.calls();
-        assert_eq!(calls.len(), 3);
+        assert_eq!(calls.len(), 4);
         assert_eq!(calls[1].0, "50");
         assert_eq!(
             calls[1].1,
@@ -1584,7 +1608,12 @@ mod test {
             calls[2].1,
             vec![EpisodeRef::new(1, 2), EpisodeRef::new(1, 3)]
         );
-        assert!(has_pending.load(Ordering::Relaxed));
+        assert_eq!(calls[3].0, "50");
+        assert_eq!(
+            calls[3].1,
+            vec![EpisodeRef::new(2, 2), EpisodeRef::new(2, 3)]
+        );
+        assert!(!has_pending.load(Ordering::Relaxed));
         Ok(())
     }
 
