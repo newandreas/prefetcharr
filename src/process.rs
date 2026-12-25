@@ -14,13 +14,18 @@ use tracing::{debug, error, info, warn};
 use crate::{
     Message,
     config::PrefetchNum,
-    media_server::{EpisodeRef, NowPlaying, PrefetchKey, Queue, Series},
+    media_server::{EpisodeRef, NowPlaying, PrefetchKey, Queue, Series, User},
     sonarr,
     util::once::Seen,
 };
 
 struct Pending {
+    user: User,
     series: Series,
+    library: Option<String>,
+    // Most recently seen episode for this session, used to drop stale owed
+    // items on episode changes and match restarted sessions.
+    current: EpisodeRef,
     // BTreeSet so iteration is always (season, episode) ascending — the
     // backend Queue::append impls must receive episodes in playback order.
     owed: BTreeSet<EpisodeRef>,
@@ -106,11 +111,16 @@ impl Actor {
             && let Some(sid) = np.session_id.clone()
             && !pairs.is_empty()
         {
+            let current = EpisodeRef::new(np.season, np.episode);
             let entry = self.pending.entry(sid).or_insert_with(|| Pending {
+                user: np.user.clone(),
                 series: np.series.clone(),
+                library: np.library.clone(),
+                current,
                 owed: BTreeSet::new(),
                 last_seen: Instant::now(),
             });
+            entry.current = current;
             entry.owed.extend(pairs.iter().copied());
         }
 
@@ -255,16 +265,66 @@ impl Actor {
         let Some(sid) = np.session_id.as_deref() else {
             return;
         };
+        let now = Instant::now();
+        let current = EpisodeRef::new(np.season, np.episode);
         if let Some(p) = self.pending.get_mut(sid) {
-            // If the user switched to a different series within the same
-            // session, drop stale owed pairs — they belong to the previous
-            // show and would never be resolvable in the new context.
-            if p.series != np.series {
-                p.series = np.series.clone();
+            if p.user != np.user || p.series != np.series || p.library != np.library {
+                // Drop stale owed pairs when switching user, series, or library
+                // within the same session — they cannot be resolved here.
                 p.owed.clear();
+            } else if current < p.current {
+                // Jumped backwards (e.g. s02e03 -> s01e02); later owed items
+                // no longer apply after the current episode.
+                p.owed.clear();
+            } else if current > p.current {
+                // Advanced forward; drop now-playing or skipped episodes.
+                p.owed.retain(|&ep| ep > current);
             }
-            p.last_seen = Instant::now();
+            p.user = np.user.clone();
+            p.series = np.series.clone();
+            p.library.clone_from(&np.library);
+            p.current = current;
+            p.last_seen = now;
+            if !p.owed.is_empty() {
+                return;
+            }
+            self.pending.remove(sid);
         }
+
+        // Adopt still-future owed episodes from any matching session so a
+        // playback restart (new session ID) does not lose pending queue items.
+        let matching: Vec<String> = self
+            .pending
+            .iter()
+            .filter(|(_, p)| {
+                p.user == np.user
+                    && p.series == np.series
+                    && p.library == np.library
+                    && p.current <= current
+                    && p.owed.iter().any(|&ep| ep > current)
+            })
+            .map(|(old_sid, _)| old_sid.clone())
+            .collect();
+        if matching.is_empty() {
+            return;
+        }
+        let mut adopted = BTreeSet::new();
+        for old_sid in matching {
+            if let Some(old) = self.pending.remove(&old_sid) {
+                adopted.extend(old.owed.into_iter().filter(|&ep| ep > current));
+            }
+        }
+        self.pending.insert(
+            sid.to_string(),
+            Pending {
+                user: np.user.clone(),
+                series: np.series.clone(),
+                library: np.library.clone(),
+                current,
+                owed: adopted,
+                last_seen: now,
+            },
+        );
     }
 
     async fn flush_queue(&mut self, np: &NowPlaying) {
@@ -1191,6 +1251,340 @@ mod test {
             .ok();
 
         assert!(!has_pending.load(Ordering::Relaxed));
+        Ok(())
+    }
+
+    // Restarting playback under a new session ID adopts pending episodes from
+    // the previous session without re-running the Sonarr search.
+    #[tokio::test]
+    #[test_log::test]
+    async fn queue_session_restart_adopts_pending() -> Result<(), Box<dyn std::error::Error>> {
+        let fake = FakeSonarr::start().await;
+        fake.add_series(default_series());
+        fake.add_episodes(default_episodes());
+
+        let queue = Arc::new(FakeQueue::default());
+        let has_pending = Arc::new(AtomicBool::new(false));
+        let mut actor = actor_with_queue(
+            &fake,
+            2,
+            queue.clone(),
+            has_pending.clone(),
+            Duration::from_secs(3600),
+        );
+
+        queue.override_next(HashSet::new());
+        actor
+            .prefetch(NowPlaying {
+                series: Series::Title("TestShow".to_string()),
+                season: 1,
+                episode: 1,
+                session_id: Some("44".into()),
+                ..np_default()
+            })
+            .await?;
+        assert!(has_pending.load(Ordering::Relaxed));
+
+        actor
+            .prefetch(NowPlaying {
+                series: Series::Title("TestShow".to_string()),
+                season: 1,
+                episode: 1,
+                session_id: Some("45".into()),
+                ..np_default()
+            })
+            .await?;
+
+        assert_eq!(fake.commands().len(), 1);
+        let calls = queue.calls();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[1].0, "45");
+        assert_eq!(
+            calls[1].1,
+            vec![EpisodeRef::new(1, 2), EpisodeRef::new(1, 3)]
+        );
+        assert!(!has_pending.load(Ordering::Relaxed));
+        Ok(())
+    }
+
+    // Pending episodes from one user are never adopted by another user even
+    // when watching the same series and episode.
+    #[tokio::test]
+    #[test_log::test]
+    async fn queue_session_restart_does_not_cross_users() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let fake = FakeSonarr::start().await;
+        fake.add_series(default_series());
+        fake.add_episodes(default_episodes());
+
+        let queue = Arc::new(FakeQueue::default());
+        let has_pending = Arc::new(AtomicBool::new(false));
+        let mut actor = actor_with_queue(
+            &fake,
+            2,
+            queue.clone(),
+            has_pending.clone(),
+            Duration::from_secs(3600),
+        );
+
+        queue.override_next(HashSet::new());
+        actor
+            .prefetch(NowPlaying {
+                series: Series::Title("TestShow".to_string()),
+                season: 1,
+                episode: 1,
+                session_id: Some("44".into()),
+                ..np_default()
+            })
+            .await?;
+
+        let mut other = np_default();
+        other.user.name = "other".to_string();
+        other.user.id = "other-id".to_string();
+        queue.override_next(HashSet::new());
+        actor
+            .prefetch(NowPlaying {
+                series: Series::Title("TestShow".to_string()),
+                season: 1,
+                episode: 1,
+                session_id: Some("45".into()),
+                ..other
+            })
+            .await?;
+
+        let calls = queue.calls();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].0, "44");
+        assert_eq!(calls[1].0, "45");
+        assert_eq!(
+            calls[1].1,
+            vec![EpisodeRef::new(1, 2), EpisodeRef::new(1, 3)]
+        );
+        assert!(has_pending.load(Ordering::Relaxed));
+        Ok(())
+    }
+
+    // Advancing to the next episode under a new session ID retains still-owed
+    // future episodes even if Sonarr already marks them hasFile=true.
+    #[tokio::test]
+    #[test_log::test]
+    async fn queue_episode_advance_across_new_session_retains_future_owed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fake = FakeSonarr::start().await;
+        fake.add_series(default_series());
+        fake.add_episodes(default_episodes());
+
+        let queue = Arc::new(FakeQueue::default());
+        let has_pending = Arc::new(AtomicBool::new(false));
+        let mut actor = actor_with_queue(
+            &fake,
+            2,
+            queue.clone(),
+            has_pending.clone(),
+            Duration::from_secs(3600),
+        );
+
+        queue.override_next([EpisodeRef::new(1, 2)].into_iter().collect());
+        actor
+            .prefetch(NowPlaying {
+                series: Series::Title("TestShow".to_string()),
+                season: 1,
+                episode: 1,
+                session_id: Some("44".into()),
+                ..np_default()
+            })
+            .await?;
+        assert!(has_pending.load(Ordering::Relaxed));
+
+        fake.set_episode_has_file(13, true);
+        actor
+            .prefetch(NowPlaying {
+                series: Series::Title("TestShow".to_string()),
+                season: 1,
+                episode: 2,
+                session_id: Some("45".into()),
+                ..np_default()
+            })
+            .await?;
+
+        let calls = queue.calls();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[1].0, "45");
+        assert_eq!(
+            calls[1].1,
+            vec![EpisodeRef::new(1, 3), EpisodeRef::new(1, 4)]
+        );
+        assert!(!has_pending.load(Ordering::Relaxed));
+        Ok(())
+    }
+
+    // Skipping forward past owed episodes drops them instead of enqueueing
+    // them after the later episode.
+    #[tokio::test]
+    #[test_log::test]
+    async fn queue_jump_forward_drops_passed_owed() -> Result<(), Box<dyn std::error::Error>> {
+        let fake = FakeSonarr::start().await;
+        fake.add_series(default_series());
+        fake.add_episodes(default_episodes());
+
+        let queue = Arc::new(FakeQueue::default());
+        let has_pending = Arc::new(AtomicBool::new(false));
+        let mut actor = actor_with_queue(
+            &fake,
+            2,
+            queue.clone(),
+            has_pending.clone(),
+            Duration::from_secs(3600),
+        );
+
+        queue.override_next(HashSet::new());
+        actor
+            .prefetch(NowPlaying {
+                series: Series::Title("TestShow".to_string()),
+                season: 1,
+                episode: 1,
+                session_id: Some("44".into()),
+                ..np_default()
+            })
+            .await?;
+        assert!(has_pending.load(Ordering::Relaxed));
+
+        actor
+            .prefetch(NowPlaying {
+                series: Series::Title("TestShow".to_string()),
+                season: 2,
+                episode: 1,
+                session_id: Some("44".into()),
+                ..np_default()
+            })
+            .await?;
+
+        let calls = queue.calls();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(
+            calls[1].1,
+            vec![EpisodeRef::new(2, 2), EpisodeRef::new(2, 3)]
+        );
+        assert!(!has_pending.load(Ordering::Relaxed));
+        Ok(())
+    }
+
+    // Jumping backwards within the same session drops later owed episodes that
+    // no longer follow the current position.
+    #[tokio::test]
+    #[test_log::test]
+    async fn queue_jump_backward_drops_later_owed() -> Result<(), Box<dyn std::error::Error>> {
+        let fake = FakeSonarr::start().await;
+        fake.add_series(default_series());
+        fake.add_episodes(default_episodes());
+
+        let queue = Arc::new(FakeQueue::default());
+        let has_pending = Arc::new(AtomicBool::new(false));
+        let mut actor = actor_with_queue(
+            &fake,
+            2,
+            queue.clone(),
+            has_pending.clone(),
+            Duration::from_secs(3600),
+        );
+
+        queue.override_next(HashSet::new());
+        actor
+            .prefetch(NowPlaying {
+                series: Series::Title("TestShow".to_string()),
+                season: 2,
+                episode: 3,
+                session_id: Some("44".into()),
+                ..np_default()
+            })
+            .await?;
+        assert!(has_pending.load(Ordering::Relaxed));
+
+        actor
+            .prefetch(NowPlaying {
+                series: Series::Title("TestShow".to_string()),
+                season: 1,
+                episode: 2,
+                session_id: Some("44".into()),
+                ..np_default()
+            })
+            .await?;
+
+        let calls = queue.calls();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(
+            calls[1].1,
+            vec![EpisodeRef::new(1, 3), EpisodeRef::new(1, 4)]
+        );
+        assert!(!has_pending.load(Ordering::Relaxed));
+        Ok(())
+    }
+
+    // Two concurrent sessions for the same user on different seasons keep
+    // their pending queues isolated.
+    #[tokio::test]
+    #[test_log::test]
+    async fn queue_two_devices_different_episodes_stay_isolated()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fake = FakeSonarr::start().await;
+        fake.add_series(default_series());
+        fake.add_episodes(default_episodes());
+
+        let queue = Arc::new(FakeQueue::default());
+        let has_pending = Arc::new(AtomicBool::new(false));
+        let mut actor = actor_with_queue(
+            &fake,
+            2,
+            queue.clone(),
+            has_pending.clone(),
+            Duration::from_secs(3600),
+        );
+
+        queue.override_next(HashSet::new());
+        actor
+            .prefetch(NowPlaying {
+                series: Series::Title("TestShow".to_string()),
+                season: 1,
+                episode: 1,
+                session_id: Some("44".into()),
+                ..np_default()
+            })
+            .await?;
+
+        queue.override_next(HashSet::new());
+        actor
+            .prefetch(NowPlaying {
+                series: Series::Title("TestShow".to_string()),
+                season: 2,
+                episode: 1,
+                session_id: Some("50".into()),
+                ..np_default()
+            })
+            .await?;
+
+        actor
+            .prefetch(NowPlaying {
+                series: Series::Title("TestShow".to_string()),
+                season: 1,
+                episode: 1,
+                session_id: Some("44".into()),
+                ..np_default()
+            })
+            .await?;
+
+        let calls = queue.calls();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[1].0, "50");
+        assert_eq!(
+            calls[1].1,
+            vec![EpisodeRef::new(2, 2), EpisodeRef::new(2, 3)]
+        );
+        assert_eq!(calls[2].0, "44");
+        assert_eq!(
+            calls[2].1,
+            vec![EpisodeRef::new(1, 2), EpisodeRef::new(1, 3)]
+        );
+        assert!(has_pending.load(Ordering::Relaxed));
         Ok(())
     }
 

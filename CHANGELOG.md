@@ -12,6 +12,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `media_server.exclude_users` option to prevent selected users from
   triggering prefetches, even when they are also in `media_server.users`.
 
+### Fixed
+
+- Pending play-queue episodes now transfer when a user restarts or advances
+  playback under a new session ID, and stale owed episodes are dropped on
+  episode skips or backward jumps.
+- Plex: insert upcoming episodes into the active play queue at the right
+  position relative to the currently playing item instead of appending to the
+  end, so newly fetched episodes play before already-queued later seasons.
+
 ### Security
 
 - Update dependencies to fix `serde_json` `RawValue` validation and stack

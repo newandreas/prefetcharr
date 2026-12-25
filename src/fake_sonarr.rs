@@ -85,6 +85,17 @@ impl FakeSonarr {
             .unwrap_or(Value::Null)
     }
 
+    pub fn set_episode_has_file(&self, id: i32, has_file: bool) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(ep) = state
+            .episodes
+            .iter_mut()
+            .find(|e| e["id"].as_i64() == Some(i64::from(id)))
+        {
+            ep["hasFile"] = Value::Bool(has_file);
+        }
+    }
+
     pub fn series_state(&self, id: i32) -> Value {
         self.state
             .lock()
